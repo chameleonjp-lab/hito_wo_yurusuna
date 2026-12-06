@@ -112,6 +112,9 @@
   .stat{display:flex;justify-content:space-between;gap:10px;background:#0e1420;border:1px solid #2d3c59;border-radius:12px;padding:10px;}
   .stat b{color:#ffdf7e;}
   .resultMessage{background:#0e1420;border:1px solid #33405e;border-radius:14px;padding:12px;line-height:1.7;color:#e9dfcf;}
+  .resultImageFallback:not([hidden]){display:grid;gap:8px;margin-top:12px;}
+  .resultImageFallback p{margin:0;color:#e9dfcf;}
+  .resultImageFallback a{background:#202c44;border-radius:12px;padding:12px;display:block;color:#fff;font-weight:800;text-align:center;}
   .shareTextBox{width:100%;min-height:118px;box-sizing:border-box;resize:vertical;background:#0b111b;color:#e9dfcf;border:1px solid #33405e;border-radius:12px;padding:10px;font-size:13px;line-height:1.55;user-select:text;-webkit-user-select:text;}
 
   @media (min-width:560px){
@@ -285,6 +288,11 @@
     <div id="resultMessage" class="resultMessage"></div>
     <div id="resultStats" class="resultStats"></div>
     <textarea id="resultShareText" class="shareTextBox" readonly aria-label="結果のシェア文"></textarea>
+    <div id="resultImageFallback" class="resultImageFallback" hidden>
+      <p id="resultImageHint" role="status"></p>
+      <a id="btnSaveResultImage" download="hito-wo-yurusuna-result.png"></a>
+      <a id="btnOpenResultPost" target="_blank" rel="noopener noreferrer">Xでシェア</a>
+    </div>
     <p id="rankStatus" class="small">ランキング登録：確認中</p>
     <button id="btnSubmitRetry" class="ghost" hidden>送信を再試行</button>
     <p id="rankingState" class="small" role="status" aria-live="polite"></p>
@@ -293,7 +301,7 @@
     <div class="btns">
       <button id="btnRetry" class="primary">もう一度プレイ</button>
       <button id="btnHome" class="ghost">ホームへ戻る</button>
-      <button id="btnShareResult" class="ghost common-x-share">Xでシェア</button><a class="common-ranking-link" href="https://chameleonjp-lab.github.io/chameleonjp_lab/ranking.html?game=hito_wo_yurusuna">ランキング</a>
+      <button id="btnShareResult" class="ghost common-x-share" disabled>Xでシェア</button><a class="common-ranking-link" href="https://chameleonjp-lab.github.io/chameleonjp_lab/ranking.html?game=hito_wo_yurusuna">ランキング</a>
       <button id="btnOtherResult" class="ghost">カメレオンJPの実験場へ</button>
     </div>
   </div>
@@ -705,6 +713,8 @@ let BOARD_H = ROWS * TILE;
 let game = null;
 let lastFrame = 0;
 let resultPayload = null;
+const resultBoards = new WeakMap();
+let resultShare = null;
 let historyLocked = false;
 
 const emojiCache = new Map();
@@ -753,6 +763,7 @@ function setText(el, text){ if(el && el.textContent !== text) el.textContent = t
 function setHtml(el, html){ if(el && el._html !== html){ el.innerHTML = html; el._html = html; } }
 
 function showScreen(id){
+  if(id!=="resultScreen") clearResultImage();
   document.querySelectorAll(".screen").forEach(s => s.classList.remove("active"));
   document.getElementById(id).classList.add("active");
   setTimeout(resizeCanvas, 30);
@@ -1457,6 +1468,20 @@ function endGame(cleared){
     playerName:game.playerName,
     receipt:PlayReceipts.finish(game.receipt,{score,clearWave:getClearWave(),kills:game.kills,money:Math.max(0,Math.round(game.money)),cleared:!!cleared})
   };
+  // Copy the actual finished canvas before resize/replay can redraw or clear it.
+  try {
+    if (canvas.width && canvas.height) {
+      render();
+      const board = document.createElement("canvas");
+      board.width = canvas.width;
+      board.height = canvas.height;
+      const target = board.getContext("2d");
+      if (target) {
+        target.drawImage(canvas, 0, 0);
+        resultBoards.set(resultPayload, board);
+      }
+    }
+  } catch { /* Result and score also work if a board snapshot is unavailable. */ }
   setTimeout(showResult, 350);
 }
 
@@ -1467,14 +1492,22 @@ function showResult(){
   document.getElementById("resultTitle").textContent = r.cleared ? T.text("結果：クリア") : T.text("結果：敗北");
   document.getElementById("resultMessage").innerHTML = r.message;
   const stats = document.getElementById("resultStats");
-  stats.innerHTML = [
+  const resultRows = [
     [T.text("クリア波数"), T.text("{p0}波",{p0:(r.clearWave)})],
     [T.text("スコア"), T.text("{p0}点",{p0:(fmt(r.score))})],
     [T.text("撃破"), T.text("{p0}体",{p0:(fmt(r.kills))})],
     [T.text("残り資金"), `${fmt(r.money)}`]
-  ].map(([k,v]) => `<div class="stat"><span>${k}</span><b>${v}</b></div>`).join("");
+  ];
+  stats.innerHTML = resultRows.map(([k,v]) => `<div class="stat"><span>${k}</span><b>${v}</b></div>`).join("");
   const shareBox = document.getElementById("resultShareText");
   if(shareBox) shareBox.value = detailedResultShareText();
+  beginResultImage({
+    result: r,
+    title: document.getElementById("resultTitle").textContent,
+    message: document.getElementById("resultMessage").innerText,
+    rows: resultRows,
+    text: detailedResultShareText()
+  });
   renderSubmissionStatus(r.receipt);
   void loadResultRanking();
   if(r.receipt?.status === 'pending') void submitResult(r.receipt);
@@ -2216,6 +2249,149 @@ function resultShareText(){
 
 function detailedResultShareText(){ return resultShareText(); }
 
+const RESULT_IMAGE_UI = {
+  ja:["結果画像を保存","保存した画像をXの投稿画面で添付してください。","結果画像を作れませんでした。","終了時の盤面"],
+  en:["Save result image","Attach the saved image in the X composer.","The result image could not be created.","Final board"],
+  es:["Guardar imagen del resultado","Adjunta la imagen guardada en X.","No se pudo crear la imagen del resultado.","Tablero final"],
+  "pt-BR":["Salvar imagem do resultado","Anexe a imagem salva na tela de publicação do X.","Não foi possível criar a imagem do resultado.","Tabuleiro final"],
+  "zh-Hans":["保存结果图片","请在 X 的发帖页面附上保存的图片。","无法生成结果图片。","最终棋盘"],
+  fr:["Enregistrer l’image du résultat","Joignez l’image enregistrée à votre publication sur X.","Impossible de créer l’image du résultat.","Terrain à la fin"],
+  de:["Ergebnisbild speichern","Hänge das gespeicherte Bild im X-Beitragsfenster an.","Das Ergebnisbild konnte nicht erstellt werden.","Abschließendes Spielfeld"],
+  ko:["결과 이미지 저장","X 게시 화면에서 저장한 이미지를 첨부하세요.","결과 이미지를 만들 수 없습니다.","종료 시 전장"],
+  ru:["Сохранить изображение результата","Прикрепите сохранённое изображение к публикации в X.","Не удалось создать изображение результата.","Поле в конце игры"],
+  it:["Salva l’immagine del risultato","Allega l’immagine salvata nella schermata di pubblicazione su X.","Impossibile creare l’immagine del risultato.","Campo finale"],
+  "zh-Hant":["儲存結果圖片","請在 X 的發文畫面附上儲存的圖片。","無法產生結果圖片。","最終棋盤"],
+  id:["Simpan gambar hasil","Lampirkan gambar yang disimpan di jendela posting X.","Gambar hasil tidak dapat dibuat.","Papan akhir"],
+  tr:["Sonuç görselini kaydet","Kaydettiğin görseli X gönderisine ekle.","Sonuç görseli oluşturulamadı.","Son oyun alanı"],
+  vi:["Lưu ảnh kết quả","Đính kèm ảnh đã lưu trong cửa sổ soạn bài trên X.","Không thể tạo ảnh kết quả.","Bàn cờ khi kết thúc"],
+  th:["บันทึกภาพผลการเล่น","แนบภาพที่บันทึกไว้ในหน้าสร้างโพสต์บน X","สร้างภาพผลการเล่นไม่ได้","สนามเมื่อจบเกม"]
+};
+
+function clearResultImage(){
+  if(resultShare?.imageUrl) URL.revokeObjectURL(resultShare.imageUrl);
+  resultShare = null;
+  document.getElementById("btnShareResult").disabled = true;
+  document.getElementById("resultImageFallback").hidden = true;
+  document.getElementById("btnSaveResultImage").removeAttribute("href");
+  document.getElementById("btnOpenResultPost").removeAttribute("href");
+}
+
+function renderResultImage({result,title,message,rows}){
+  const board = resultBoards.get(result);
+  const card = document.createElement("canvas");
+  card.width = 1080;
+  const boardWidth = board ? Math.min(930, Math.round(699 * board.width / board.height)) : 0;
+  const boardHeight = board ? Math.round(boardWidth * board.height / board.width) : 0;
+  card.height = board ? 696 + boardHeight : 644;
+  const g = card.getContext("2d");
+  if(!g) throw new Error("2D canvas unavailable");
+  const gold = "#ffdf7e";
+  const cream = "#f7ead7";
+  const muted = "#c7c2cc";
+  const panel = (x,y,w,h,background,border)=>{
+    g.beginPath();
+    g.roundRect(x,y,w,h,24);
+    g.fillStyle=background;
+    g.fill();
+    if(border){
+      g.strokeStyle=border;
+      g.lineWidth=2;
+      g.stroke();
+    }
+  };
+  const write = (text,x,y,size,color,width,align="left",weight=800)=>{
+    while(size>12){
+      g.font=weight+" "+size+"px system-ui, sans-serif";
+      if(g.measureText(text).width<=width) break;
+      size--;
+    }
+    g.fillStyle=color;
+    g.textAlign=align;
+    g.textBaseline="middle";
+    g.fillText(text,x,y,width);
+  };
+  const bg=g.createRadialGradient(520,0,20,520,0,card.height);
+  bg.addColorStop(0,"#24314b");
+  bg.addColorStop(.7,"#0c111b");
+  bg.addColorStop(1,"#090c12");
+  g.fillStyle=bg;
+  g.fillRect(0,0,card.width,card.height);
+  panel(30,30,1020,card.height-60,"#131b2b","#394960");
+  write(GAME_TITLE,66,88,52,cream,670);
+  drawEmoji(g,"👨‍🌾",922,93,86);
+  drawEmoji(g,result.cleared ? "🐉" : "🚩",838,94,60);
+  const accent=result.cleared ? "#95dead" : "#ffc3bd";
+  panel(65,149,950,192,"#0e1420","#33405e");
+  write(title,90,191,37,accent,870);
+  write(rows[1][0],90,255,26,muted,360);
+  write(rows[1][1],988,270,74,gold,655,"right",900);
+  const lines=message.split(/\r?\n/).filter(Boolean);
+  panel(65,355,950,102,"#0e1420","#33405e");
+  lines.slice(0,2).forEach((line,i)=>write(line,88,lines.length===1 ? 405 : 386+i*39,27,cream,900));
+  [rows[0],rows[2],rows[3]].forEach(([label,value],i)=>{
+    const x=65+i*319;
+    panel(x,470,310,104,"#101a29","#33405e");
+    write(label,x+20,503,26,muted,270);
+    write(value,x+20,544,35,cream,270,"left",900);
+  });
+  if(board){
+    write(RESULT_IMAGE_UI[T.lang][3],540,615,31,cream,920,"center");
+    const x=(1080-boardWidth)/2, y=643;
+    panel(x-8,y-8,boardWidth+16,boardHeight+16,"#080c12","#4b5973");
+    g.drawImage(board,x,y,boardWidth,boardHeight);
+  }
+  return card;
+}
+
+function beginResultImage(snapshot){
+  clearResultImage();
+  const text=snapshot.text.split("\n").filter(line=>line.trim()!==PUBLIC_URL).join("\n");
+  const intent=new URL("https://x.com/intent/post");
+  intent.searchParams.set("text",snapshot.text);
+  const prepared={result:snapshot.result, text, fallback:snapshot.text, file:null, imageUrl:null, busy:false};
+  resultShare=prepared;
+  document.getElementById("btnOpenResultPost").href=intent.href;
+  const done=blob=>{
+    if(resultShare!==prepared) return;
+    if(blob){
+      try {
+        prepared.file=new File([blob],"hito-wo-yurusuna-result.png",{type:"image/png"});
+        prepared.imageUrl=URL.createObjectURL(blob);
+        document.getElementById("btnSaveResultImage").href=prepared.imageUrl;
+      } catch { prepared.file=null; }
+    }
+    document.getElementById("btnShareResult").disabled=false;
+  };
+  try{ renderResultImage(snapshot).toBlob(done,"image/png"); }
+  catch{ done(null); }
+}
+
+function fallbackResultImage(prepared){
+  if(resultShare!==prepared || resultPayload!==prepared.result || !document.getElementById("resultScreen").classList.contains("active")) return;
+  const [saveLabel, hint, failed]=RESULT_IMAGE_UI[T.lang];
+  const save=document.getElementById("btnSaveResultImage");
+  save.textContent=saveLabel;
+  save.hidden=!prepared.imageUrl;
+  document.getElementById("resultImageHint").textContent=prepared.imageUrl ? hint : failed;
+  document.getElementById("resultImageFallback").hidden=false;
+  if(prepared.imageUrl) save.click();
+  shareText(prepared.fallback);
+}
+
+async function shareResultImage(){
+  const prepared=resultShare;
+  if(!prepared || prepared.busy || resultPayload!==prepared.result || !document.getElementById("resultScreen").classList.contains("active")) return;
+  const payload={title:GAME_TITLE,text:prepared.text,url:PUBLIC_URL,files:[prepared.file]};
+  let supported=false;
+  try{supported=!!prepared.file && typeof navigator.share==="function" && !!navigator.canShare?.(payload);}
+  catch{ /* The save-and-attach path remains available. */ }
+  if(!supported){ fallbackResultImage(prepared); return; }
+  prepared.busy=true;
+  try{ await navigator.share(payload); }
+  catch(error){ if(error?.name!=="AbortError") fallbackResultImage(prepared); }
+  finally{ prepared.busy=false; }
+}
+
 function guideEscape(s){
   return String(s).replace(/[&<>"]/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[ch]));
 }
@@ -2388,7 +2564,7 @@ $("btnHome").onclick = () => { game=null; showScreen("homeScreen"); renderSavedR
 $("btnOther").onclick = () => { location.href = "https://chameleonjp-lab.github.io/chameleonjp_lab/"; };
 $("btnOtherResult").onclick = () => { location.href = "https://chameleonjp-lab.github.io/chameleonjp_lab/"; };
 $("btnShareHome").onclick = () => shareText(T.text("{p0}\nヒトを許さない動物たちが攻めてくる。武器を置いて、👨‍🌾を守れ。\n{p1}",{p0:(GAME_TITLE),p1:(PUBLIC_URL)}) + "\n" + SHARE_TAGS);
-$("btnShareResult").onclick = () => shareText(detailedResultShareText());
+$("btnShareResult").onclick = shareResultImage;
 $("btnRules").onclick = () => openRulesModal();
 $("btnGuide").onclick = () => openGuideModal("towers");
 $("guideClose").onclick = closeGuideModal;
