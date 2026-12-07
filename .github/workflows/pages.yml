@@ -16,6 +16,7 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    container: mcr.microsoft.com/playwright:v1.62.1-noble
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -27,7 +28,8 @@ jobs:
       - run: python3 tools/check-site.py
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm test
-      - run: node node_modules/@playwright/test/cli.js install --with-deps chromium webkit
+      - run: node tests/play-start-recovery-browser.cjs
+      - run: BROWSER_ENGINE=webkit node tests/play-start-recovery-browser.cjs
       - run: npm run test:browser
       - name: Mobile share acceptance (Chromium)
         run: BROWSER_ENGINE=chromium node tools/share-visual.cjs
