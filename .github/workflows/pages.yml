@@ -30,6 +30,8 @@ jobs:
       - run: npm test
       - run: node tests/play-start-recovery-browser.cjs
       - run: BROWSER_ENGINE=webkit node tests/play-start-recovery-browser.cjs
+      - run: node tests/play-start-ui-browser.cjs
+      - run: BROWSER_ENGINE=webkit node tests/play-start-ui-browser.cjs
       - run: npm run test:browser
       - name: Mobile share acceptance (Chromium)
         run: BROWSER_ENGINE=chromium node tools/share-visual.cjs
