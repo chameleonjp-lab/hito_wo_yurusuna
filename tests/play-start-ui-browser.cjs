@@ -102,6 +102,12 @@ async function main() {
     assert.match(row.id, /^[a-f0-9-]{36}$/);
     assert.equal(row.startedAt, startTime);
     assert.equal(row.legacyAttempted, true, 'new batch enrollment stays OFF in this build');
+    await first.click('#btnPause');
+    assert.equal(await first.locator('#btnPause').textContent(), '▶');
+    await first.click('#btnSpeed');
+    await first.click('#btnPause');
+    assert.equal(await first.locator('#btnPause').textContent(), '⏸');
+    assert.deepEqual(await backup(first), [row], 'resuming or changing speed cannot start a new defence');
     assert.equal(attempts.length, 0);
     await first.close();
 
