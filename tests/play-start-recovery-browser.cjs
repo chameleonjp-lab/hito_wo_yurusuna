@@ -191,6 +191,28 @@ async function main(){
     [{slug:'hito_wo_yurusuna',options:{id:initialOfflineId,mode:'default',startedAt:begin,legacyOwned:true}}]);
   await cold.close();
 
+  const dualId='93f1e99b-1546-4a6f-8870-001123456780';
+  const dualSource=await open('denied&offline');
+  await dualSource.evaluate(async id=>{handoff.record(id);await handoff.flush();},dualId);
+  await dualSource.close();
+  const dual=await open('denied&modern&flaky&failBackupScan',false);
+  await dual.waitForFunction(()=>window.backupRetryCallbacks.length===1);
+  await dual.evaluate(async()=>{
+    const timer=backupRetryCallbacks.shift();window.clock+=timer.ms;
+    window.failBackupScan=0;void timer.fn();
+  });
+  await dual.waitForFunction(()=>window.backupRetryCallbacks.length>0);
+  const firstAttempt=await dual.evaluate(()=>({loads,calls,delays:backupRetryCallbacks.map(t=>t.ms)}));
+  assert.equal(firstAttempt.loads,1);
+  assert.deepEqual(firstAttempt.calls,[]);
+  assert.deepEqual(firstAttempt.delays,[30_000]);
+  await dual.evaluate(()=>{const timer=backupRetryCallbacks.shift();window.clock+=timer.ms;void timer.fn();});
+  await dual.waitForFunction(()=>typeof window.finishSharedSave==='function');
+  await dual.evaluate(async()=>{finishSharedSave(true);await handoff.flush();});
+  assert.deepEqual(await dual.evaluate(()=>confirmed),
+    [{slug:'hito_wo_yurusuna',options:{id:dualId,mode:'default',startedAt:begin,legacyOwned:true}}]);
+  await dual.close();
+
   const limitId='93f1e99b-1546-4a6f-8870-001123456798';
   const beforeLimit=await open('denied&offline');
   await beforeLimit.evaluate(async id=>{handoff.record(id);await handoff.flush();},limitId);
