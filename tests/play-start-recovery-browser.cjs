@@ -23,12 +23,20 @@ async function main(){
    const createFixture=(() => {${body}
      return createPlayStartHandoff;
    })();
-   window.calls=[];window.confirmed=[];window.loads=0;window.events={timers:0};
+   window.calls=[];window.confirmed=[];window.loads=0;window.events={timers:0};window.backupRetryCallbacks=[];
    window.handoff=createFixture({
     get localStorage(){if(window.denied)throw new DOMException('fixture denies storage','SecurityError');return window.localStorage;},
-    indexedDB,crypto,navigator:{locks:window.navigator.locks,get onLine(){return !window.offline;}},document,
+    get indexedDB(){
+      if(window.deniedBackupProperty)throw new DOMException("fixture denies access to the backup API","SecurityError");
+      return window.noBackupAPI?undefined:{open(...args){
+      if(args[0]===${JSON.stringify(dbName)}&&window.failBackupScan>0){
+        window.backupReadRefusals=(window.backupReadRefusals||0)+1;
+        throw new DOMException("fixture temporarily blocks a backup read","InvalidStateError");
+      }
+      return indexedDB.open(...args);
+    }};},crypto,navigator:{locks:window.navigator.locks,get onLine(){return !window.offline;}},document,
     addEventListener:window.addEventListener.bind(window),dispatchEvent:window.dispatchEvent.bind(window),
-    clearTimeout(){},setTimeout(){window.events.timers++;return 1;},
+    clearTimeout(){},setTimeout(fn,ms){window.events.timers++;if(window.captureReadTimers)window.backupRetryCallbacks.push({fn,ms});return 1;},
    },{enabled:true,now:()=>window.clock,
       load:async()=>{
        window.loads++;
@@ -70,6 +78,10 @@ async function main(){
    window.modern=p.has('modern');
    window.flaky=p.has('flaky');
    window.pauseImport=p.has('pauseImport');
+   window.noBackupAPI=p.has('noBackupAPI');
+   window.deniedBackupProperty=p.has('deniedBackupProperty');
+   window.captureReadTimers=p.has('failBackupScan');
+   window.failBackupScan=window.captureReadTimers?1:0;
    window.blockProbe=p.has('blockProbe');
    if(window.blockProbe){
      const get=IDBObjectStore.prototype.get;
@@ -85,6 +97,169 @@ async function main(){
   const empty=await open('denied');
   assert.deepEqual(await empty.evaluate(()=>({calls,loads})),{calls:[],loads:0});
   await empty.close();
+
+  const localOnly=await open('noBackupAPI');
+  assert.deepEqual(await localOnly.evaluate(()=>({loads,calls})),{loads:0,calls:[]});
+  const localOnlyID='93f1e99b-1546-4a6f-8870-001123456792';
+  await localOnly.evaluate(async id=>{handoff.record(id);await handoff.flush();},localOnlyID);
+  assert.deepEqual(await localOnly.evaluate(()=>confirmed),
+    [{slug:'hito_wo_yurusuna',options:{id:localOnlyID,mode:'default',startedAt:begin,legacyOwned:true}}]);
+  assert.equal(await localOnly.evaluate(id=>localStorage.getItem('hito_wo_yurusuna:play-start-handoff:v1:'+id),localOnlyID),null);
+  await localOnly.close();
+
+  const deniedKeyID='93f1e99b-1546-4a6f-8870-001123456791';
+  const deniedKey='hito_wo_yurusuna:play-start-handoff:v1:'+deniedKeyID;
+  const propertySource=await open('denied&offline');
+  await propertySource.evaluate(async({id,key,begin})=>{
+    handoff.record(id);await handoff.flush();
+    localStorage.setItem(key,JSON.stringify({startedAt:begin+2000,legacyAttempted:false}));
+  },{id:deniedKeyID,key:deniedKey,begin});
+  const propertyDenied=await open('deniedBackupProperty&failBackupScan');
+  assert.deepEqual(await propertyDenied.evaluate(()=>({loads,calls,delays:backupRetryCallbacks.map(t=>t.ms)})),
+    {loads:0,calls:[],delays:[15_000]},'a throwing storage property is not the same as an absent API');
+  await propertyDenied.evaluate(()=>{
+    const timer=backupRetryCallbacks.shift();window.clock+=timer.ms;
+    window.failBackupScan=0;window.deniedBackupProperty=false;void timer.fn();
+  });
+  await propertyDenied.evaluate(()=>handoff.flush());
+  assert.deepEqual(await propertyDenied.evaluate(()=>calls),[]);
+  assert.equal(await propertyDenied.evaluate(key=>JSON.parse(localStorage.getItem(key)).startedAt,deniedKey),begin+2000);
+  await propertySource.evaluate(key=>localStorage.removeItem(key),deniedKey);
+  await propertySource.close();await propertyDenied.close();
+  const propertyRecovery=await open('denied&modern',false);
+  await propertyRecovery.waitForFunction(()=>typeof window.finishSharedSave==='function');
+  await propertyRecovery.evaluate(async()=>{finishSharedSave(true);await handoff.flush();});
+  assert.deepEqual(await propertyRecovery.evaluate(()=>confirmed),
+    [{slug:'hito_wo_yurusuna',options:{id:deniedKeyID,mode:'default',startedAt:begin,legacyOwned:true}}]);
+  await propertyRecovery.close();
+
+  const readId='93f1e99b-1546-4a6f-8870-001123456797';
+  const beforeRead=await open('denied&offline');
+  await beforeRead.evaluate(async id=>{handoff.record(id);await handoff.flush();},readId);
+  await beforeRead.close();
+  const readRetry=await open('denied&modern&failBackupScan',false);
+  await readRetry.waitForFunction(()=>window.backupRetryCallbacks.length===1);
+  assert.deepEqual(await readRetry.evaluate(()=>({loads,calls,delays:backupRetryCallbacks.map(t=>t.ms)})),
+    {loads:0,calls:[],delays:[15_000]});
+  await readRetry.evaluate(async()=>{
+    for(const name of ['pageshow','online','visibilitychange','online'])window.dispatchEvent(new Event(name));
+    await handoff.flush();
+  });
+  assert.deepEqual(await readRetry.evaluate(()=>({refusals:backupReadRefusals,queued:backupRetryCallbacks.length,calls: calls.length})),
+    {refusals:1,queued:1,calls:0},'repeated lifecycle events must not bypass the local retry wait');
+  await readRetry.evaluate(()=>{const timer=backupRetryCallbacks.shift();window.clock+=timer.ms;window.failBackupScan=0;void timer.fn();});
+  await readRetry.waitForFunction(()=>typeof window.finishSharedSave==='function');
+  await readRetry.evaluate(async()=>{finishSharedSave(true);await handoff.flush();});
+  assert.deepEqual(await readRetry.evaluate(()=>confirmed),
+    [{slug:'hito_wo_yurusuna',options:{id:readId,mode:'default',startedAt:begin,legacyOwned:true}}]);
+  await readRetry.close();
+
+  const offlineId='93f1e99b-1546-4a6f-8870-001123456794';
+  const beforeOffline=await open('denied&offline');
+  await beforeOffline.evaluate(async id=>{handoff.record(id);await handoff.flush();},offlineId);
+  await beforeOffline.close();
+  const switching=await open('denied&modern&failBackupScan',false);
+  await switching.waitForFunction(()=>window.backupRetryCallbacks.length===1);
+  await switching.evaluate(async()=>{
+    window.offline=true;
+    const timer=backupRetryCallbacks.shift();
+    window.clock+=timer.ms;
+    window.failBackupScan=0;
+    void timer.fn();
+    await handoff.flush();
+  });
+  assert.deepEqual(await switching.evaluate(()=>({loads,calls,delays:backupRetryCallbacks.map(t=>t.ms)})),
+    {loads:0,calls:[],delays:[]},'a successful local read is not permission to send while offline');
+  await switching.evaluate(()=>{window.offline=false;window.dispatchEvent(new Event('online'));});
+  await switching.waitForFunction(()=>typeof window.finishSharedSave==='function');
+  await switching.evaluate(async()=>{finishSharedSave(true);await handoff.flush();});
+  assert.deepEqual(await switching.evaluate(()=>confirmed),
+    [{slug:'hito_wo_yurusuna',options:{id:offlineId,mode:'default',startedAt:begin,legacyOwned:true}}]);
+  await switching.close();
+
+  const initialOfflineId='93f1e99b-1546-4a6f-8870-001123456793';
+  const coldSource=await open('denied&offline');
+  await coldSource.evaluate(async id=>{handoff.record(id);await handoff.flush();},initialOfflineId);
+  await coldSource.close();
+  const cold=await open('denied&modern&offline&failBackupScan');
+  assert.deepEqual(await cold.evaluate(()=>({calls,delays:backupRetryCallbacks.map(t=>t.ms)})),
+    {calls:[],delays:[]});
+  await cold.evaluate(()=>{window.failBackupScan=0;window.offline=false;window.dispatchEvent(new Event('online'));});
+  await cold.waitForFunction(()=>typeof window.finishSharedSave==='function');
+  await cold.evaluate(async()=>{finishSharedSave(true);await handoff.flush();});
+  assert.deepEqual(await cold.evaluate(()=>confirmed),
+    [{slug:'hito_wo_yurusuna',options:{id:initialOfflineId,mode:'default',startedAt:begin,legacyOwned:true}}]);
+  await cold.close();
+
+  const dualId='93f1e99b-1546-4a6f-8870-001123456780';
+  const dualSource=await open('denied&offline');
+  await dualSource.evaluate(async id=>{handoff.record(id);await handoff.flush();},dualId);
+  await dualSource.close();
+  const dual=await open('denied&modern&flaky&failBackupScan',false);
+  await dual.waitForFunction(()=>window.backupRetryCallbacks.length===1);
+  await dual.evaluate(async()=>{
+    const timer=backupRetryCallbacks.shift();window.clock+=timer.ms;
+    window.failBackupScan=0;void timer.fn();
+  });
+  await dual.waitForFunction(()=>window.backupRetryCallbacks.length>0);
+  const firstAttempt=await dual.evaluate(()=>({loads,calls,delays:backupRetryCallbacks.map(t=>t.ms)}));
+  assert.equal(firstAttempt.loads,1);
+  assert.deepEqual(firstAttempt.calls,[]);
+  assert.deepEqual(firstAttempt.delays,[30_000]);
+  await dual.evaluate(()=>{const timer=backupRetryCallbacks.shift();window.clock+=timer.ms;void timer.fn();});
+  await dual.waitForFunction(()=>typeof window.finishSharedSave==='function');
+  await dual.evaluate(async()=>{finishSharedSave(true);await handoff.flush();});
+  assert.deepEqual(await dual.evaluate(()=>confirmed),
+    [{slug:'hito_wo_yurusuna',options:{id:dualId,mode:'default',startedAt:begin,legacyOwned:true}}]);
+  await dual.close();
+
+  const limitId='93f1e99b-1546-4a6f-8870-001123456798';
+  const beforeLimit=await open('denied&offline');
+  await beforeLimit.evaluate(async id=>{handoff.record(id);await handoff.flush();},limitId);
+  await beforeLimit.close();
+  const exhausted=await open('denied&modern&failBackupScan',false);
+  for(const ms of [15_000,30_000,60_000]){
+    await exhausted.waitForFunction(()=>window.backupRetryCallbacks.length===1);
+    assert.deepEqual(await exhausted.evaluate(()=>backupRetryCallbacks.map(t=>t.ms)),[ms]);
+    await exhausted.evaluate(async()=>{
+      const timer=backupRetryCallbacks.shift();window.clock+=timer.ms;void timer.fn();
+      await handoff.flush(); // join the IndexedDB attempt before checking the next delay
+    });
+  }
+  assert.deepEqual(await exhausted.evaluate(()=>({loads,calls,delays:backupRetryCallbacks.map(t=>t.ms)})),
+    {loads:0,calls:[],delays:[]});
+  await exhausted.close();
+  const laterRead=await open('denied&modern',false);
+  await laterRead.waitForFunction(()=>typeof window.finishSharedSave==='function');
+  await laterRead.evaluate(async()=>{finishSharedSave(true);await handoff.flush();});
+  assert.deepEqual(await laterRead.evaluate(()=>confirmed),
+    [{slug:'hito_wo_yurusuna',options:{id:limitId,mode:'default',startedAt:begin,legacyOwned:true}}]);
+  await laterRead.close();
+
+  const ambiguousId='93f1e99b-1546-4a6f-8870-001123456799';
+  const localKey='hito_wo_yurusuna:play-start-handoff:v1:'+ambiguousId;
+  const sourceAmbiguous=await open('denied&offline');
+  await sourceAmbiguous.evaluate(async ({id,key,begin})=>{
+    handoff.record(id);await handoff.flush();
+    localStorage.setItem(key,JSON.stringify({startedAt:begin+2000,legacyAttempted:false}));
+  },{id:ambiguousId,key:localKey,begin});
+  const ambiguous=await open('failBackupScan');
+  assert.deepEqual(await ambiguous.evaluate(()=>({loads,calls,delays:backupRetryCallbacks.map(t=>t.ms)})),
+    {loads:0,calls:[],delays:[15_000]},'do not offer the local copy when the backup is unreadable');
+  await ambiguous.evaluate(()=>{const timer=backupRetryCallbacks.shift();window.clock+=timer.ms;window.failBackupScan=0;void timer.fn();});
+  await ambiguous.evaluate(()=>handoff.flush());
+  assert.deepEqual(await ambiguous.evaluate(()=>calls),[],'both copies conflict even after read recovery');
+  assert.equal(await ambiguous.evaluate(key=>JSON.parse(localStorage.getItem(key)).startedAt,localKey),begin+2000);
+  // Remove the conflicting value only in this isolated browser fixture; the
+  // separate real receipt must still be available after reopening.
+  await sourceAmbiguous.evaluate(key=>localStorage.removeItem(key),localKey);
+  await sourceAmbiguous.close();await ambiguous.close();
+  const preserved=await open('denied&modern',false);
+  await preserved.waitForFunction(()=>typeof window.finishSharedSave==='function');
+  await preserved.evaluate(async()=>{finishSharedSave(true);await handoff.flush();});
+  assert.deepEqual(await preserved.evaluate(()=>confirmed),
+    [{slug:'hito_wo_yurusuna',options:{id:ambiguousId,mode:'default',startedAt:begin,legacyOwned:true}}]);
+  await preserved.close();
 
   const first=await open('denied&offline');
   await first.evaluate(async id=>{handoff.record(id);await handoff.flush();},id);
