@@ -48,3 +48,20 @@ test('delayed cancelled countdown cannot register a replaced or ended run',()=>{
  assert.equal(guard(),true); callback();
  assert.deepEqual(counted,[[current.receipt.id,now]]);
 });
+
+for(const trigger of ['timer','pagehide'])test('repairs only local persistence while offline: '+trigger,()=>{
+ const entries=new Map(), timers=new Map(), listeners=new Map(); let available=false,serial=0,imports=0;
+ const win={navigator:{onLine:false},
+  get localStorage(){if(!available)throw Error('temporarily unavailable');return {get length(){return entries.size},key:i=>[...entries.keys()][i],getItem:k=>entries.get(k)??null,setItem:(k,v)=>entries.set(k,v)};},
+  setTimeout(fn){timers.set(++serial,fn);return serial;},clearTimeout:id=>timers.delete(id),
+  addEventListener:(event,fn)=>listeners.set(event,fn),dispatchEvent(){}};
+ const build=vm.runInNewContext(code.split('const commonPlayStartHandoff')[0]+';createPlayStartHandoff;', {window:win});
+ const q=build(win,{enabled:true,load:async()=>{imports++;throw Error('offline');}});
+ const original=at+981;
+ q.record(id,original);assert.equal(entries.size,0);
+ available=true;
+ if(trigger==='timer')for(const [n,fn] of [...timers]){timers.delete(n);fn();}
+ else listeners.get('pagehide')();
+ assert.deepEqual(JSON.parse(entries.get(key)),{startedAt:original,legacyAttempted:true});
+ assert.equal(timers.size,0);assert.equal(imports,0);
+});
