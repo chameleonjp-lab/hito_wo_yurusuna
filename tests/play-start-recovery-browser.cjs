@@ -23,7 +23,7 @@ async function main(){
    const createFixture=(() => {${body}
      return createPlayStartHandoff;
    })();
-   window.calls=[];window.confirmed=[];window.loads=0;window.events={timers:0};window.backupRetryCallbacks=[];
+   window.calls=[];window.confirmed=[];window.loads=0;window.events={timers:0};window.backupRetryCallbacks=[];window.localRecoveryCallbacks=[];
    window.handoff=createFixture({
     get localStorage(){if(window.denied)throw new DOMException('fixture denies storage','SecurityError');return window.localStorage;},
     get indexedDB(){
@@ -36,7 +36,7 @@ async function main(){
       return indexedDB.open(...args);
     }};},crypto,navigator:{locks:window.navigator.locks,get onLine(){return !window.offline;}},document,
     addEventListener:window.addEventListener.bind(window),dispatchEvent:window.dispatchEvent.bind(window),
-    clearTimeout(){},setTimeout(fn,ms){window.events.timers++;if(window.captureReadTimers)window.backupRetryCallbacks.push({fn,ms});return 1;},
+    clearTimeout(){},setTimeout(fn,ms){window.events.timers++;if(window.captureReadTimers)window.backupRetryCallbacks.push({fn,ms});if(window.captureLocalRecovery)window.localRecoveryCallbacks.push({fn,ms});return 1;},
    },{enabled:true,now:()=>window.clock,
       load:async()=>{
        window.loads++;
@@ -106,6 +106,31 @@ async function main(){
     [{slug:'hito_wo_yurusuna',options:{id:localOnlyID,mode:'default',startedAt:begin,legacyOwned:true}}]);
   assert.equal(await localOnly.evaluate(id=>localStorage.getItem('hito_wo_yurusuna:play-start-handoff:v1:'+id),localOnlyID),null);
   await localOnly.close();
+
+  const repairId='93f1e99b-1546-4a6f-8870-001123456776';
+  const repairKey='hito_wo_yurusuna:play-start-handoff:v1:'+repairId;
+  const repair=await open('denied&offline&deniedBackupProperty');
+  await repair.evaluate(async ({id,startedAt})=>{
+   window.captureLocalRecovery=true;
+   handoff.record(id,startedAt);
+   await handoff.flush();
+  },{id:repairId,startedAt:begin+981});
+  await repair.waitForFunction(()=>localRecoveryCallbacks.length===1);
+  const restored=await repair.evaluate(({repairKey,begin})=>{
+   if(localStorage.getItem(repairKey)!==null)throw Error('receipt was unexpectedly durable before recovery');
+   window.denied=false;
+   const timer=localRecoveryCallbacks.shift();
+   window.clock=begin+2000;
+   timer.fn();
+   return {receipt:JSON.parse(localStorage.getItem(repairKey)),loads,calls};
+  },{repairKey,begin});
+  assert.deepEqual(restored,{receipt:{startedAt:begin+981,legacyAttempted:true},loads:0,calls:[]});
+  await repair.close();
+  const repairReopened=await open('offline&noBackupAPI');
+  assert.deepEqual(await repairReopened.evaluate(key=>JSON.parse(localStorage.getItem(key)),repairKey),restored.receipt);
+  await repairReopened.evaluate(key=>localStorage.removeItem(key),repairKey);
+  await repairReopened.close();
+
 
   const deniedKeyID='93f1e99b-1546-4a6f-8870-001123456791';
   const deniedKey='hito_wo_yurusuna:play-start-handoff:v1:'+deniedKeyID;
