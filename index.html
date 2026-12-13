@@ -1415,23 +1415,47 @@ function countdown(done, isCurrent = () => true){
   let n = 3;
   el.textContent = n;
   el.classList.add("show");
-  const tick = () => {
-    if (!isCurrent()) return;
-    n--;
-    if(n <= 0){
-      el.textContent = T.text("開始");
-      setTimeout(() => {
-        if (!isCurrent()) return;
+  // Only visible, unpaused time counts toward the first playable placement.
+  const play = game;
+  let remaining = 650, due = 0, timer = null, generation = 0, away = false;
+  const blocked = () => away || document.hidden || play.paused;
+  function sync(event){
+    if (event?.type === 'pagehide') away = true;
+    if (event?.type === 'pageshow') away = false;
+    if (timer !== null && blocked()) {
+      ++generation;
+      clearTimeout(timer);
+      timer = null;
+      remaining = Math.max(0, due - performance.now());
+    }
+    if (timer !== null || blocked() || !isCurrent()) return;
+    const token = ++generation;
+    due = performance.now() + remaining;
+    timer = setTimeout(() => {
+      if (token !== generation || !isCurrent()) return;
+      timer = null;
+      remaining = 0;
+      if (blocked()) return;
+      if (n === 0) {
+        ++generation;
+        play.syncCountdown = null;
         el.classList.remove("show");
         done();
-      }, 450);
-    } else {
-      el.textContent = n;
-      setTimeout(tick, 650);
-    }
-  };
-  setTimeout(tick, 650);
+        return;
+      }
+      n--;
+      el.textContent = n || T.text("開始");
+      remaining = n ? 650 : 450;
+      sync();
+    }, remaining);
+  }
+  play.syncCountdown = sync;
+  sync();
 }
+function syncFirstPlacement(event){ game?.syncCountdown?.(event); }
+document.addEventListener("visibilitychange", syncFirstPlacement);
+window.addEventListener("pagehide", syncFirstPlacement);
+window.addEventListener("pageshow", syncFirstPlacement);
 
 function startWave(){
   if(!game || game.over) return;
@@ -1823,7 +1847,7 @@ function towerStep(t, dt){
 }
 
 function update(dt){
-  if(!game || game.over || game.paused) return;
+  if(!game || game.over || game.paused || game.syncCountdown) return;
   game.gameTime += dt;
   const stepDt = dt * (game.phase === "wave" ? game.speed : 1);
 
@@ -2425,7 +2449,7 @@ function selectedTowerTarget(){
 let lastRealTouchAt = 0;
 let lastStageTapAt = 0;
 function handleStageTap(ev){
-  if(!game || game.over) return;
+  if(!game || game.over || game.syncCountdown) return;
   const now = performance.now();
   if(ev.type === "touchstart"){
     lastRealTouchAt = now;
@@ -3047,6 +3071,7 @@ $("btnCancelBuild").onclick = () => {
 $("btnPause").onclick = () => {
   if(!game || game.over) return;
   game.paused = !game.paused;
+  game.syncCountdown?.();
   $("btnPause").textContent = game.paused ? "▶" : "⏸";
   refreshUi();
 };
