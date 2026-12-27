@@ -54,7 +54,8 @@ def main():
     args = argparse.ArgumentParser()
     args.add_argument('--out', type=Path)
     options = args.parse_args()
-    html = (ROOT / 'index.html').read_text(encoding='utf-8')
+    html_bytes = (ROOT / 'index.html').read_bytes()
+    html = html_bytes.decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
     if '<html' not in html.lower() or '</html>' not in html.lower():
         raise ValueError('index.html is not a complete HTML document')
     page = Page()
@@ -85,9 +86,11 @@ def main():
             output.rename(output.with_name("_site.previous-" + str(time.time_ns())))
         output.mkdir()
         shutil.copy2(ROOT / 'index.html', output / 'index.html')
-        (output / '.nojekyll').touch()
+        if (output / 'index.html').read_bytes() != html_bytes:
+            raise ValueError('Staged HTML differs from verified input')
         (output / 'assets').mkdir()
         shutil.copy2(ROOT / 'assets/social-preview.png', output / 'assets/social-preview.png')
+        (output / '.nojekyll').touch()
     print(f'Validated index.html: {checked} JavaScript blocks; explicit social PNG public release')
 
 
